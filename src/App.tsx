@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Check,
+  Copy,
   Crosshair,
   HelpCircle,
   Home,
   RotateCcw,
   ShieldAlert,
+  Users,
   Volume2,
   VolumeX,
   X,
@@ -12,10 +15,13 @@ import {
 } from 'lucide-react';
 import { ItemIcon } from './components/ItemIcon';
 import { BuckshotEngine } from './game/engine';
+import { MultiplayerClient, type RoomLobbyState } from './game/multiplayerClient';
 import { BuckshotScene3D } from './game/scene3d';
+import { sound } from './game/sound';
 import {
   ITEM_DEFS,
   type Actor,
+  type GameMode,
   type GameSnapshot,
   type ItemId,
   type SceneVisualEvent,
@@ -81,41 +87,142 @@ function ChargePips({
 export function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<BuckshotEngine | null>(null);
+  const mpRef = useRef<MultiplayerClient | null>(null);
+  const mpActiveRef = useRef(false);
   const sceneRef = useRef<BuckshotScene3D | null>(null);
 
   const [snap, setSnap] = useState<GameSnapshot | null>(null);
   const [waiverName, setWaiverName] = useState('PLAYER');
   const [showHelp, setShowHelp] = useState(false);
 
+  // Multiplayer state
+  const [showMpModal, setShowMpModal] = useState(false);
+  const [mpLobby, setMpLobby] = useState<RoomLobbyState | null>(null);
+  const [mpStatus, setMpStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
+  const [mpError, setMpError] = useState<string | null>(null);
+  const [mpOpponentName, setMpOpponentName] = useState('상대방');
+  const [mpRematchReady, setMpRematchReady] = useState<[boolean, boolean]>([false, false]);
+  const [mpMode, setMpMode] = useState<GameMode>('classic');
+  const [joinCodeInput, setJoinCodeInput] = useState('');
+  const [copiedInvite, setCopiedInvite] = useState(false);
+  const [isMuted, setIsMuted] = useState(sound.muted);
+  const [localHoverItem, setLocalHoverItem] = useState<{ owner: Actor; uid: string; id: ItemId } | null>(null);
+  const [localHoverGun, setLocalHoverGun] = useState(false);
+
+  const isMpGame = Boolean(mpLobby?.started);
+
+  useEffect(() => {
+    mpActiveRef.current = Boolean(mpLobby?.started);
+  }, [mpLobby]);
+
   useEffect(() => {
     const engine = new BuckshotEngine({
       onSnapshot: (next) => {
+        if (mpActiveRef.current) return;
         setSnap(next);
+        setIsMuted(next.muted);
         sceneRef.current?.updateSnapshot(next);
       },
       onVisualEvent: (ev: SceneVisualEvent) => {
+        if (mpActiveRef.current) return;
         sceneRef.current?.triggerVisualEvent(ev);
       },
     });
     engineRef.current = engine;
+
+    const mp = new MultiplayerClient({
+      onStatus: (st) => setMpStatus(st),
+      onLobby: (lobby) => {
+        setMpLobby(lobby);
+        if (lobby) {
+          setMpMode(lobby.mode);
+          setMpError(null);
+          if (lobby.started) {
+            setShowMpModal(false);
+          }
+        } else {
+          setMpRematchReady([false, false]);
+          setLocalHoverItem(null);
+          setLocalHoverGun(false);
+        }
+      },
+      onSnapshot: (next, oppName, rematchReady) => {
+        mpActiveRef.current = true;
+        next.muted = sound.muted;
+        setSnap(next);
+        setMpOpponentName(oppName);
+        setMpRematchReady(rematchReady);
+        sceneRef.current?.updateSnapshot(next);
+        if (next.phase === 'victory' || next.phase === 'gameover') {
+          sound.setMusicIntensity(0);
+        } else if (next.mode === 'double_or_nothing') {
+          sound.setMusicIntensity(2);
+        } else {
+          sound.setMusicIntensity(next.round >= 3 ? 3 : next.round === 2 ? 2 : 1);
+        }
+      },
+      onVisualEvent: (ev) => {
+        sceneRef.current?.triggerVisualEvent(ev);
+      },
+      onError: (msg) => {
+        setMpError(msg);
+      },
+    });
+    mpRef.current = mp;
+
     const initial = engine.getSnapshot();
     setSnap(initial);
     setWaiverName(initial.stats.playerName || 'PLAYER');
 
     if (mountRef.current) {
       const scene = new BuckshotScene3D(mountRef.current, initial, {
-        onClickGun: () => engine.pickUpGun(),
-        onClickItem: (owner: Actor, uid: string) => {
-          if (owner === 'player') void engine.playerUseItem(uid);
-          else void engine.playerStealItem(uid);
+        onClickGun: () => {
+          if (mpActiveRef.current) mp.pickUpGun();
+          else engine.pickUpGun();
         },
-        onHoverItem: (info) => engine.setHoveredItem(info),
-        onHoverGun: (h) => engine.setHoveredGun(h),
+        onClickItem: (owner: Actor, uid: string) => {
+          if (mpActiveRef.current) {
+            if (owner === 'player') mp.useItem(uid);
+            else mp.stealItem(uid);
+          } else {
+            if (owner === 'player') void engine.playerUseItem(uid);
+            else void engine.playerStealItem(uid);
+          }
+        },
+        onHoverItem: (info) => {
+          if (mpActiveRef.current) {
+            if (info) sound.play('hover');
+            setLocalHoverItem(info);
+          } else {
+            engine.setHoveredItem(info);
+          }
+        },
+        onHoverGun: (h) => {
+          if (mpActiveRef.current) {
+            if (h) sound.play('hover');
+            setLocalHoverGun(h);
+          } else {
+            engine.setHoveredGun(h);
+          }
+        },
       });
       sceneRef.current = scene;
     }
 
+    // Auto-open multiplayer lobby when user visits an invite link (?room=XXXX)
+    const params = new URLSearchParams(window.location.search);
+    const invitedCode = params.get('room');
+    if (invitedCode) {
+      const clean = invitedCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+      if (clean) {
+        setJoinCodeInput(clean);
+        setShowMpModal(true);
+      }
+    }
+
     return () => {
+      mp.dispose();
+      mpRef.current = null;
       sceneRef.current?.dispose();
       sceneRef.current = null;
       engine.dispose();
@@ -123,29 +230,108 @@ export function App() {
     };
   }, []);
 
+  const handleToggleMute = () => {
+    const nextMuted = !sound.muted;
+    sound.setMuted(nextMuted);
+    setIsMuted(nextMuted);
+    if (!isMpGame) {
+      engineRef.current?.toggleMute();
+    }
+  };
+
+  const handlePickGun = () => {
+    if (isMpGame) mpRef.current?.pickUpGun();
+    else engineRef.current?.pickUpGun();
+  };
+
+  const handlePutDownGun = () => {
+    if (isMpGame) mpRef.current?.putDownGun();
+    else engineRef.current?.putDownGun();
+  };
+
+  const handlePreviewAim = (target: Actor) => {
+    if (isMpGame) mpRef.current?.previewAimTarget(target);
+    else engineRef.current?.previewAimTarget(target);
+  };
+
+  const handleFire = (target: Actor) => {
+    if (isMpGame) mpRef.current?.fire(target);
+    else void engineRef.current?.playerFire(target);
+  };
+
+  const handleUseItem = (uid: string) => {
+    if (isMpGame) mpRef.current?.useItem(uid);
+    else void engineRef.current?.playerUseItem(uid);
+  };
+
+  const handleStealItem = (uid: string) => {
+    if (isMpGame) mpRef.current?.stealItem(uid);
+    else void engineRef.current?.playerStealItem(uid);
+  };
+
+  const handleReturnHome = () => {
+    if (mpLobby || isMpGame) {
+      mpRef.current?.leaveRoom();
+      mpActiveRef.current = false;
+      setMpLobby(null);
+      setShowMpModal(false);
+    }
+    engineRef.current?.returnToMenu();
+    const fresh = engineRef.current?.getSnapshot();
+    if (fresh) {
+      setSnap(fresh);
+      sceneRef.current?.updateSnapshot(fresh);
+    }
+  };
+
+  const handleCreateRoom = () => {
+    setMpError(null);
+    void mpRef.current?.createRoom(waiverName, mpMode).catch((err: unknown) => {
+      setMpError(err instanceof Error ? err.message : '방 생성에 실패했습니다.');
+    });
+  };
+
+  const handleJoinRoom = () => {
+    setMpError(null);
+    void mpRef.current?.joinRoom(joinCodeInput, waiverName).catch((err: unknown) => {
+      setMpError(err instanceof Error ? err.message : '방 입장에 실패했습니다.');
+    });
+  };
+
+  const handleCopyInviteLink = () => {
+    if (!mpLobby) return;
+    const url = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(mpLobby.code)}`;
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(url);
+    }
+    setCopiedInvite(true);
+    sound.play('click');
+    window.setTimeout(() => setCopiedInvite(false), 1800);
+  };
+
   // Keyboard shortcuts for crisp responsiveness
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const eng = engineRef.current;
       const cur = snap;
-      if (!eng || !cur) return;
+      if (!cur) return;
       if (e.key === 'Escape') {
         if (showHelp) setShowHelp(false);
-        else if (cur.phase === 'player_aim' || cur.phase === 'player_steal') eng.putDownGun();
-      } else if (e.key === ' ' && cur.phase === 'player_turn') {
+        else if (showMpModal && !isMpGame) setShowMpModal(false);
+        else if (cur.phase === 'player_aim' || cur.phase === 'player_steal') handlePutDownGun();
+      } else if (e.key === ' ' && cur.phase === 'player_turn' && !showMpModal) {
         e.preventDefault();
-        eng.pickUpGun();
+        handlePickGun();
       } else if ((e.key === '1' || e.key === 'ArrowUp') && cur.phase === 'player_aim') {
-        void eng.playerFire('dealer');
+        handleFire('dealer');
       } else if ((e.key === '2' || e.key === 'ArrowDown') && cur.phase === 'player_aim') {
-        void eng.playerFire('player');
+        handleFire('player');
       } else if (e.key.toLowerCase() === 'm') {
-        eng.toggleMute();
+        handleToggleMute();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [snap, showHelp]);
+  }, [snap, showHelp, showMpModal, isMpGame]);
 
   const eng = engineRef.current;
 
@@ -154,7 +340,11 @@ export function App() {
     snap.phase !== 'menu' &&
     snap.phase !== 'waiver';
 
-  const hoveredDef = snap?.hoveredItem ? ITEM_DEFS[snap.hoveredItem.id] : null;
+  const opponentLabel = isMpGame ? mpOpponentName : '딜러 (DEALER)';
+  const opponentShort = isMpGame ? mpOpponentName : '딜러';
+  const activeHoveredItem = isMpGame ? localHoverItem : snap?.hoveredItem ?? null;
+  const activeHoveredGun = isMpGame ? localHoverGun : Boolean(snap?.hoveredGun);
+  const hoveredDef = activeHoveredItem ? ITEM_DEFS[activeHoveredItem.id] : null;
   const isShakeActive = snap?.damageFlash === 'player' || snap?.damageFlash === 'dealer';
 
   const bannerToneClass =
@@ -217,11 +407,11 @@ export function App() {
                 <span>규칙</span>
               </button>
               <button
-                onClick={() => eng.toggleMute()}
+                onClick={handleToggleMute}
                 className="p-2 bg-[#111411]/88 border border-[#444e42] text-[#c9d4c2] hover:bg-[#1e241e] transition-colors cursor-pointer"
-                aria-label={snap.muted ? '소리 켜기' : '소리 끄기'}
+                aria-label={isMuted ? '소리 켜기' : '소리 끄기'}
               >
-                {snap.muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
               </button>
             </div>
           </div>
@@ -269,12 +459,25 @@ export function App() {
                 : '확장 아이템(인버터·대포폰·아드레날린·유통기한 지난 약)이 모두 등장하며, 승리할 때마다 상금을 걸고 2배 도전에 나설 수 있습니다.'}
             </p>
 
-            <button
-              onClick={() => eng.openWaiver()}
-              className="px-10 py-3.5 text-base font-bold tracking-wider bg-[#d6ccb0] text-[#0d0e0c] hover:bg-[#f0e7cf] active:scale-[0.98] transition-all border border-[#fff2cf] shadow-[0_10px_32px_rgba(0,0,0,0.65)] cursor-pointer whitespace-nowrap"
-            >
-              게임 시작
-            </button>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                onClick={() => eng.openWaiver()}
+                className="px-10 py-3.5 text-base font-bold tracking-wider bg-[#d6ccb0] text-[#0d0e0c] hover:bg-[#f0e7cf] active:scale-[0.98] transition-all border border-[#fff2cf] shadow-[0_10px_32px_rgba(0,0,0,0.65)] cursor-pointer whitespace-nowrap"
+              >
+                혼자 하기
+              </button>
+              <button
+                onClick={() => {
+                  setMpError(null);
+                  setMpMode(snap.mode);
+                  setShowMpModal(true);
+                }}
+                className="flex items-center gap-2 px-6 py-3.5 text-base font-bold tracking-wider bg-[#1d2d21]/92 text-[#d5f5d9] hover:bg-[#29402e] active:scale-[0.98] transition-all border border-[#6ca876] shadow-[0_10px_32px_rgba(0,0,0,0.65)] cursor-pointer whitespace-nowrap"
+              >
+                <Users className="w-5 h-5" />
+                <span>친구와 대전 (링크 초대)</span>
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -343,7 +546,7 @@ export function App() {
           {/* Left: Dealer Charges */}
           <div className="bg-[#0d100d]/82 border border-[#3a4238] px-3 py-2">
             <ChargePips
-              label="딜러 (DEALER)"
+              label={opponentLabel}
               charges={snap.dealerCharges}
               max={snap.maxCharges}
               cut={snap.dealerDefibCut}
@@ -358,6 +561,7 @@ export function App() {
           <div className="hidden sm:flex flex-col items-center gap-1 bg-[#0d100d]/84 border border-[#3a4238] px-4 py-1.5 font-mono">
             <div className="flex items-center gap-2 text-xs text-[#c7d1bf] tabular-nums">
               <span>
+                {isMpGame && mpLobby ? `ROOM ${mpLobby.code} · ` : ''}
                 {snap.mode === 'double_or_nothing'
                   ? `세트 ${snap.doubleStreak + 1} · R${snap.round}`
                   : `ROUND ${snap.round}/3`}
@@ -388,11 +592,11 @@ export function App() {
             </div>
             <div className="flex flex-col gap-1.5 pointer-events-auto">
               <button
-                onClick={() => eng.toggleMute()}
+                onClick={handleToggleMute}
                 className="p-2 bg-[#0d100d]/86 border border-[#3a4238] text-[#b9c4b2] hover:bg-[#1b211b] cursor-pointer"
-                aria-label={snap.muted ? '소리 켜기' : '소리 끄기'}
+                aria-label={isMuted ? '소리 켜기' : '소리 끄기'}
               >
-                {snap.muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                {isMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
               </button>
               <button
                 onClick={() => setShowHelp(true)}
@@ -402,7 +606,7 @@ export function App() {
                 <HelpCircle className="w-3.5 h-3.5" />
               </button>
               <button
-                onClick={() => eng.returnToMenu()}
+                onClick={handleReturnHome}
                 className="p-2 bg-[#0d100d]/86 border border-[#3a4238] text-[#b9c4b2] hover:bg-[#1b211b] cursor-pointer"
                 aria-label="메인 메뉴"
               >
@@ -484,7 +688,7 @@ export function App() {
           <div className="text-[11px] text-[#c2ccc0] mt-0.5">{hoveredDef.detailDesc}</div>
         </div>
       )}
-      {snap.hoveredGun && snap.phase === 'player_turn' && (
+      {activeHoveredGun && snap.phase === 'player_turn' && (
         <div className="pointer-events-none absolute top-[44%] left-1/2 -translate-x-1/2 z-20 bg-[#17140d]/90 border border-[#c2b28a] px-3 py-1.5 text-xs font-mono font-bold text-[#f2e8cc] whitespace-nowrap">
           클릭하여 12게이지 산탄총 들기
         </div>
@@ -497,7 +701,7 @@ export function App() {
           {snap.phase === 'player_turn' && (
             <div className="w-full bg-[#0d100d]/90 border border-[#444f41] px-3 py-2.5 flex flex-wrap md:flex-nowrap items-center justify-between gap-2.5 shadow-[0_12px_36px_rgba(0,0,0,0.75)]">
               <button
-                onClick={() => eng.pickUpGun()}
+                onClick={handlePickGun}
                 className="flex items-center gap-2 px-5 py-2.5 text-sm font-bold bg-[#d9cfb2] text-[#11120e] hover:bg-[#f2e8cc] active:scale-[0.98] transition-all cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Crosshair className="w-4 h-4" />
@@ -525,9 +729,15 @@ export function App() {
                     return (
                       <button
                         key={item.uid}
-                        onClick={() => void eng.playerUseItem(item.uid)}
-                        onMouseEnter={() => eng.setHoveredItem({ owner: 'player', uid: item.uid, id: item.id })}
-                        onMouseLeave={() => eng.setHoveredItem(null)}
+                        onClick={() => handleUseItem(item.uid)}
+                        onMouseEnter={() => {
+                          if (isMpGame) setLocalHoverItem({ owner: 'player', uid: item.uid, id: item.id });
+                          else eng.setHoveredItem({ owner: 'player', uid: item.uid, id: item.id });
+                        }}
+                        onMouseLeave={() => {
+                          if (isMpGame) setLocalHoverItem(null);
+                          else eng.setHoveredItem(null);
+                        }}
                         disabled={disabled}
                         title={def.detailDesc}
                         className={`flex items-center gap-1.5 px-2.5 py-2 text-xs border transition-colors whitespace-nowrap shrink-0 ${
@@ -546,26 +756,26 @@ export function App() {
             </div>
           )}
 
-          {/* Aiming Phase: Choose Dealer or Self */}
+          {/* Aiming Phase: Choose Dealer/Opponent or Self */}
           {snap.phase === 'player_aim' && (
             <div className="bg-[#0d100d]/92 border border-[#5b6656] px-3 py-2.5 flex items-center gap-2.5 shadow-[0_12px_36px_rgba(0,0,0,0.75)]">
               <button
-                onMouseEnter={() => eng.previewAimTarget('dealer')}
-                onClick={() => void eng.playerFire('dealer')}
+                onMouseEnter={() => handlePreviewAim('dealer')}
+                onClick={() => handleFire('dealer')}
                 className="flex items-center gap-2 px-6 py-2.5 text-sm font-bold bg-[#b52c24] text-[#fff4f2] hover:bg-[#d6382f] active:scale-[0.98] transition-all cursor-pointer whitespace-nowrap"
               >
                 <Crosshair className="w-4 h-4" />
-                <span>딜러에게 발사 [1]</span>
+                <span>{opponentShort}에게 발사 [1]</span>
               </button>
               <button
-                onMouseEnter={() => eng.previewAimTarget('player')}
-                onClick={() => void eng.playerFire('player')}
+                onMouseEnter={() => handlePreviewAim('player')}
+                onClick={() => handleFire('player')}
                 className="flex items-center gap-2 px-5 py-2.5 text-sm font-bold bg-[#2c4e5e] text-[#ebf8fc] hover:bg-[#38657a] active:scale-[0.98] transition-all cursor-pointer whitespace-nowrap"
               >
                 <span>나에게 발사 [2]</span>
               </button>
               <button
-                onClick={() => eng.putDownGun()}
+                onClick={handlePutDownGun}
                 className="px-3.5 py-2.5 text-xs font-mono border border-[#4a5448] text-[#b8c4b2] hover:bg-[#1e241e] transition-colors cursor-pointer whitespace-nowrap"
               >
                 내려놓기
@@ -577,7 +787,7 @@ export function App() {
           {snap.phase === 'player_steal' && (
             <div className="w-full bg-[#1a130b]/94 border border-[#c98b32] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 shadow-[0_12px_36px_rgba(0,0,0,0.78)]">
               <span className="font-mono text-xs text-[#f2c983] font-bold whitespace-nowrap px-1">
-                강탈할 딜러 아이템:
+                강탈할 {opponentShort} 아이템:
               </span>
               <div className="flex items-center gap-1.5 overflow-x-auto max-w-full">
                 {snap.dealerItems
@@ -587,9 +797,15 @@ export function App() {
                     return (
                       <button
                         key={item.uid}
-                        onClick={() => void eng.playerStealItem(item.uid)}
-                        onMouseEnter={() => eng.setHoveredItem({ owner: 'dealer', uid: item.uid, id: item.id })}
-                        onMouseLeave={() => eng.setHoveredItem(null)}
+                        onClick={() => handleStealItem(item.uid)}
+                        onMouseEnter={() => {
+                          if (isMpGame) setLocalHoverItem({ owner: 'dealer', uid: item.uid, id: item.id });
+                          else eng.setHoveredItem({ owner: 'dealer', uid: item.uid, id: item.id });
+                        }}
+                        onMouseLeave={() => {
+                          if (isMpGame) setLocalHoverItem(null);
+                          else eng.setHoveredItem(null);
+                        }}
                         className="flex items-center gap-1.5 px-3 py-2 text-xs bg-[#2c1f10] border border-[#b57c2d] text-[#fce0b0] hover:bg-[#473016] transition-colors cursor-pointer whitespace-nowrap shrink-0"
                       >
                         <ItemIcon id={item.id} className="w-3.5 h-3.5" />
@@ -599,7 +815,7 @@ export function App() {
                   })}
               </div>
               <button
-                onClick={() => eng.putDownGun()}
+                onClick={handlePutDownGun}
                 className="px-3 py-2 text-xs font-mono border border-[#6e522d] text-[#d6be96] hover:bg-[#2e2214] cursor-pointer whitespace-nowrap"
               >
                 취소
@@ -668,7 +884,7 @@ export function App() {
             <div className="mt-5 grid grid-cols-2 gap-y-2.5 gap-x-4 border-y border-white/10 py-4 font-mono text-xs tabular-nums">
               <div className="text-[#99a693]">발사 횟수</div>
               <div className="text-right text-[#e0e8da] font-bold">{snap.runSummary.shotsFired}발</div>
-              <div className="text-[#99a693]">딜러 명중 피해</div>
+              <div className="text-[#99a693]">{opponentShort} 명중 피해</div>
               <div className="text-right text-[#e0e8da] font-bold">{snap.runSummary.dealerHitsDealt}</div>
               <div className="text-[#99a693]">받은 실탄 피해</div>
               <div className="text-right text-[#e0e8da] font-bold">{snap.runSummary.liveHitsTaken}</div>
@@ -678,19 +894,232 @@ export function App() {
 
             <div className="mt-6 flex items-center gap-3">
               <button
-                onClick={() => eng.returnToMenu()}
+                onClick={handleReturnHome}
                 className="px-4 py-2.5 text-xs font-mono border border-[#4f594c] text-[#c2ccc0] hover:bg-white/5 transition-colors cursor-pointer whitespace-nowrap"
               >
-                메인 메뉴
+                {isMpGame ? '방 나가기' : '메인 메뉴'}
               </button>
               <button
-                onClick={() => eng.openWaiver()}
+                onClick={() => {
+                  if (isMpGame) mpRef.current?.rematch();
+                  else eng.openWaiver();
+                }}
                 className="flex-1 flex items-center justify-center gap-2 py-2.5 text-sm font-bold bg-[#d9cfb2] text-[#11120e] hover:bg-[#f2e8cc] transition-colors cursor-pointer whitespace-nowrap"
               >
                 <RotateCcw className="w-4 h-4" />
-                <span>다시 도전</span>
+                <span>
+                  {isMpGame
+                    ? `재대결 (${(mpRematchReady[0] ? 1 : 0) + (mpRematchReady[1] ? 1 : 0)}/2)`
+                    : '다시 도전'}
+                </span>
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===================== MULTIPLAYER LOBBY MODAL ===================== */}
+      {showMpModal && (
+        <div className="absolute inset-0 z-40 flex items-center justify-center p-4 bg-black/78">
+          <div className="w-full max-w-md bg-[#101310] border border-[#5f785c] p-6 shadow-2xl animate-fade-up">
+            <div className="flex items-center justify-between border-b border-[#2b3429] pb-3 mb-4">
+              <div className="flex items-center gap-2">
+                <Users className="w-5 h-5 text-[#87d992]" />
+                <h2 className="font-display text-2xl font-bold text-[#e6e0cc] tracking-wide">
+                  친구와 1대1 온라인 대전
+                </h2>
+              </div>
+              <button
+                onClick={() => {
+                  if (mpLobby && !mpLobby.started) mpRef.current?.leaveRoom();
+                  setShowMpModal(false);
+                }}
+                className="p-1 text-[#98a692] hover:text-white cursor-pointer"
+                aria-label="닫기"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {mpError && (
+              <div className="mb-4 px-3 py-2 text-xs font-mono bg-[#29110f] border border-[#b3392e] text-[#ffb8b0]">
+                {mpError}
+              </div>
+            )}
+
+            {!mpLobby ? (
+              <div className="flex flex-col gap-4">
+                <div>
+                  <label className="block mb-1.5 text-xs font-mono text-[#aebaa8]">
+                    닉네임 (최대 6자)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={6}
+                    value={waiverName}
+                    onChange={(e) => setWaiverName(e.target.value.toUpperCase())}
+                    placeholder="PLAYER"
+                    className="w-full px-3 py-2 font-mono text-sm font-bold tracking-widest uppercase bg-[#171c17] border border-[#495746] text-[#e8e3d3] focus:outline-none focus:border-[#87d992]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block mb-1.5 text-xs font-mono text-[#aebaa8]">
+                    방 규칙 선택
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      onClick={() => setMpMode('classic')}
+                      className={`py-2 text-xs font-mono border cursor-pointer ${
+                        mpMode === 'classic'
+                          ? 'bg-[#e3dac0] text-[#11120e] border-[#e3dac0] font-bold'
+                          : 'bg-[#151915] text-[#aeb8a9] border-[#3d473b]'
+                      }`}
+                    >
+                      일반 3라운드
+                    </button>
+                    <button
+                      onClick={() => setMpMode('double_or_nothing')}
+                      className={`py-2 text-xs font-mono border cursor-pointer ${
+                        mpMode === 'double_or_nothing'
+                          ? 'bg-[#b33228] text-[#fff2ee] border-[#db5448] font-bold'
+                          : 'bg-[#151915] text-[#c99b95] border-[#593330]'
+                      }`}
+                    >
+                      더블 오어 낫씽
+                    </button>
+                  </div>
+                </div>
+
+                <button
+                  onClick={handleCreateRoom}
+                  disabled={mpStatus === 'connecting'}
+                  className="w-full py-3 text-sm font-bold bg-[#d9cfb2] text-[#11120e] hover:bg-[#f2e8cc] disabled:opacity-50 cursor-pointer"
+                >
+                  {mpStatus === 'connecting' ? '서버 연결 중...' : '새 방 만들기 (초대 링크 생성)'}
+                </button>
+
+                <div className="relative flex items-center py-1">
+                  <div className="flex-grow border-t border-[#2d362b]" />
+                  <span className="px-3 text-[11px] font-mono text-[#7c8c77]">또는 코드로 입장</span>
+                  <div className="flex-grow border-t border-[#2d362b]" />
+                </div>
+
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    maxLength={6}
+                    value={joinCodeInput}
+                    onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleJoinRoom();
+                    }}
+                    placeholder="방 코드 (예: K7M2)"
+                    className="flex-1 px-3 py-2 font-mono text-sm font-bold tracking-[0.22em] uppercase text-center bg-[#171c17] border border-[#495746] text-[#f0e9d2] focus:outline-none focus:border-[#87d992]"
+                  />
+                  <button
+                    onClick={handleJoinRoom}
+                    disabled={mpStatus === 'connecting' || !joinCodeInput.trim()}
+                    className="px-5 py-2 text-sm font-bold bg-[#2c5234] text-[#e8ffec] border border-[#6ca876] hover:bg-[#386942] disabled:opacity-45 cursor-pointer whitespace-nowrap"
+                  >
+                    입장
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-4">
+                <div className="bg-[#151a15] border border-[#445441] p-4 flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-[11px] font-mono text-[#8fa18a]">방 코드</div>
+                    <div className="font-mono text-3xl font-bold tracking-[0.26em] text-[#f2e8cc]">
+                      {mpLobby.code}
+                    </div>
+                  </div>
+                  <button
+                    onClick={handleCopyInviteLink}
+                    className="flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-mono font-bold bg-[#233326] border border-[#6ca876] text-[#d6f5da] hover:bg-[#2f4533] cursor-pointer whitespace-nowrap"
+                  >
+                    {copiedInvite ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedInvite ? '복사됨!' : '초대 링크 복사'}</span>
+                  </button>
+                </div>
+
+                <div className="flex flex-col gap-2">
+                  {[0, 1].map((s) => {
+                    const p = mpLobby.players[s as 0 | 1];
+                    const isMe = mpLobby.mySeat === s;
+                    return (
+                      <div
+                        key={s}
+                        className={`px-3.5 py-2.5 border flex items-center justify-between text-xs font-mono ${
+                          p?.connected
+                            ? 'bg-[#161f17] border-[#4e7a54] text-[#e2f2e4]'
+                            : 'bg-[#131513] border-[#30362f] text-[#7c8778]'
+                        }`}
+                      >
+                        <span>
+                          {s === 0 ? '방장' : '게스트'} · {p ? p.name : '친구 대기 중...'}
+                          {isMe && p ? ' (나)' : ''}
+                        </span>
+                        <span className={p?.connected ? 'text-[#87e094] font-bold' : 'text-[#8a9187]'}>
+                          {p?.connected ? '접속됨' : '대기'}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {mpLobby.mySeat === 0 && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      onClick={() => mpRef.current?.setMode('classic')}
+                      className={`py-2 text-xs font-mono border cursor-pointer ${
+                        mpLobby.mode === 'classic'
+                          ? 'bg-[#e3dac0] text-[#11120e] border-[#e3dac0] font-bold'
+                          : 'bg-[#151915] text-[#aeb8a9] border-[#3d473b]'
+                      }`}
+                    >
+                      일반 3라운드
+                    </button>
+                    <button
+                      onClick={() => mpRef.current?.setMode('double_or_nothing')}
+                      className={`py-2 text-xs font-mono border cursor-pointer ${
+                        mpLobby.mode === 'double_or_nothing'
+                          ? 'bg-[#b33228] text-[#fff2ee] border-[#db5448] font-bold'
+                          : 'bg-[#151915] text-[#c99b95] border-[#593330]'
+                      }`}
+                    >
+                      더블 오어 낫씽
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    onClick={() => {
+                      mpRef.current?.leaveRoom();
+                      setShowMpModal(false);
+                    }}
+                    className="px-4 py-2.5 text-xs font-mono border border-[#4a5448] text-[#c0ccba] hover:bg-white/5 cursor-pointer"
+                  >
+                    나가기
+                  </button>
+                  {mpLobby.mySeat === 0 ? (
+                    <button
+                      onClick={() => mpRef.current?.startGame()}
+                      disabled={!mpLobby.players[0]?.connected || !mpLobby.players[1]?.connected}
+                      className="flex-1 py-2.5 text-sm font-bold bg-[#d9cfb2] text-[#11120e] hover:bg-[#f2e8cc] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      {mpLobby.players[1]?.connected ? '게임 시작' : '상대 입장 대기 중...'}
+                    </button>
+                  ) : (
+                    <div className="flex-1 py-2.5 text-xs font-mono text-center bg-[#151a15] border border-[#3a4538] text-[#b8c9b5]">
+                      방장이 게임을 시작하길 기다리는 중...
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
