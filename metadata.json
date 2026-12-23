@@ -1,0 +1,6 @@
+{
+  "name": "벅샷 룰렛 (Buckshot Roulette)",
+  "description": "지하 클럽의 철제 테이블에서 12게이지 산탄총으로 딜러와 목숨을 건 확률 게임을 벌이는 3D 테이블탑 스릴러 게임.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
